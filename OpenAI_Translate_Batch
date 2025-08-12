@@ -1,0 +1,876 @@
+' ----------------------------------------
+' Oversættelses- og valideringsmodul (stabil) + HandsOff-popup
+' Kræver: JsonConverter (VBA-JSON), ark: "Konfiguration","OpenAI_salg","API_Log"
+' Og en UserForm ved navn uHandsOff + modul: modHandsOff
+' ----------------------------------------
+Option Explicit
+
+' Re-entrancy guard
+Private m_IsRunning As Boolean
+
+' Husk sidste vinduestilstand så vi kan gendanne
+Private m_PrevWinState As XlWindowState
+
+' ===========
+' ENTRYPOINT
+' ===========
+Public Sub TranslateSalesTexts_Batch()
+    If m_IsRunning Then
+        MsgBox "En kørsel er allerede i gang. Vent til den er færdig.", vbInformation
+        Exit Sub
+    End If
+    m_IsRunning = True
+
+    ' Gem app-tilstande og sæt "hands off"
+    Dim prevCalc As XlCalculation, prevEvents As Boolean, prevUpdate As Boolean
+    prevCalc = Application.Calculation
+    prevEvents = Application.EnableEvents
+    prevUpdate = Application.ScreenUpdating
+    m_PrevWinState = Application.WindowState
+
+    On Error Resume Next
+    Application.Calculation = xlCalculationManual
+    Application.EnableEvents = False
+    Application.ScreenUpdating = False
+    On Error GoTo 0
+
+    ' Vis "rør ikke Excel", og minimer Excel
+    HandsOff_Show "Starter oversættelse – rør ikke Excel."
+    On Error Resume Next
+    Application.WindowState = xlMinimized
+    On Error GoTo 0
+
+    On Error GoTo FailHard
+
+    Dim wsCfg As Worksheet: Set wsCfg = ThisWorkbook.Sheets("Konfiguration")
+    Dim wsOut As Worksheet: Set wsOut = ThisWorkbook.Sheets("OpenAI_salg")
+    Dim wsLog As Worksheet: Set wsLog = ThisWorkbook.Sheets("API_Log") ' <- kun her!
+
+    ClearScanFormatting wsOut
+
+    Dim apiKey As String, modelName As String
+    Dim promptTransl As String
+    Dim tempTranslate As Double
+
+    Dim shortDict As Object: Set shortDict = CreateObject("Scripting.Dictionary")
+    Dim longDict  As Object: Set longDict = CreateObject("Scripting.Dictionary")
+    Dim skipDict  As Object: Set skipDict = CreateObject("Scripting.Dictionary")
+    Dim langs     As Object: Set langs = CreateObject("Scripting.Dictionary")
+
+    ReadConfiguration wsCfg, apiKey, modelName, promptTransl, tempTranslate, shortDict, longDict, skipDict, langs
+    If Len(apiKey) = 0 Then Err.Raise vbObjectError + 7101, , "API_KEY mangler i Konfiguration"
+    If Len(modelName) = 0 Then Err.Raise vbObjectError + 7102, , "MODEL mangler i Konfiguration"
+    If Len(promptTransl) = 0 Then Err.Raise vbObjectError + 7103, , "PROMPT_TRANSLATE mangler i Konfiguration"
+
+    Dim lastRow As Long
+    lastRow = GetMaxLastRow(wsOut, Array("C", "D", "G", "H"))
+    If lastRow < 2 Then
+        MsgBox "Ingen data i 'OpenAI_salg'.", vbInformation
+        GoTo FinallyAll
+    End If
+
+    BuildBaseTexts_DKFirst wsOut, lastRow
+
+    ' Kør pr. sprog
+    Dim lang As Variant, lc As String
+    For Each lang In langs.Keys
+        lc = CStr(lang)
+        If GetFlag(shortDict, lc) = 1 Then
+            HandsOff_Update "Oversætter (kort) ? " & GetTargetLanguageName(lc)
+            DoTranslateBatch wsOut, wsLog, apiKey, modelName, promptTransl, tempTranslate, lc, True, lastRow, skipDict
+        End If
+        If GetFlag(longDict, lc) = 1 Then
+            HandsOff_Update "Oversætter (lang) ? " & GetTargetLanguageName(lc)
+            DoTranslateBatch wsOut, wsLog, apiKey, modelName, promptTransl, tempTranslate, lc, False, lastRow, skipDict
+        End If
+    Next lang
+
+    HandsOff_Update "Scanner for 'ChatGPT' og HTML-fejl…"
+    Dim hits As Long, firstHit As String
+    hits = FlagChatGPTMentions(wsOut, firstHit)
+
+    Dim htmlErrs As Long, firstHtmlErr As String
+    htmlErrs = ValidateHTMLInSheet(wsOut, firstHtmlErr)
+
+    Dim msg As String
+    msg = "Oversættelse færdig (batch)." & vbCrLf & _
+          "• ChatGPT fundet: " & hits & vbCrLf & _
+          "• HTML-fejl fundet: " & htmlErrs
+
+    Dim goToAddr As String
+    If htmlErrs > 0 Then
+        goToAddr = firstHtmlErr
+    ElseIf hits > 0 Then
+        goToAddr = firstHit
+    End If
+
+    If Len(goToAddr) > 0 Then
+        On Error Resume Next
+        If MsgBox(msg & vbCrLf & vbCrLf & "Vil du gå til første fund?", vbYesNo + vbInformation) = vbYes Then
+            Application.Goto wsOut.Range(goToAddr), True
+        End If
+        On Error GoTo 0
+    Else
+        MsgBox msg, vbInformation
+    End If
+
+FinallyAll:
+    ' Gendan app-tilstande og fjern "hands off"
+    On Error Resume Next
+    Application.Calculation = prevCalc
+    Application.EnableEvents = prevEvents
+    Application.ScreenUpdating = prevUpdate
+    Application.WindowState = m_PrevWinState
+    HandsOff_Hide
+    ' Ryd INPROG uanset udfald
+    ClearStatusInprog ThisWorkbook.Sheets("OpenAI_salg")
+    On Error GoTo 0
+
+    m_IsRunning = False
+    Exit Sub
+
+FailHard:
+    If Err.Number <> 0 Then
+        On Error Resume Next
+        Set wsLog = ThisWorkbook.Sheets("API_Log")
+        Dim r As Long
+        r = wsLog.Cells(wsLog.Rows.count, 1).End(xlUp).row + 1
+        wsLog.Cells(r, 1).Value = Now
+        wsLog.Cells(r, 2).Value = "Error in TranslateSalesTexts_Batch"
+        wsLog.Cells(r, 3).Value = Err.Number
+        wsLog.Cells(r, 4).Value = Err.Description
+        On Error GoTo 0
+        MsgBox "Kritisk fejl (" & Err.Number & "): " & Err.Description & vbCrLf & "Tjek 'API_Log'.", vbCritical
+    End If
+    Resume FinallyAll
+End Sub
+
+' =========================
+' BASETEKSTER (T/U)
+' =========================
+Private Sub BuildBaseTexts_DKFirst(ByVal ws As Worksheet, ByVal lastRow As Long)
+    Dim r As Long
+    Dim sDK As String, sEN As String, lDK As String, lENg As String
+    For r = 2 To lastRow
+        sDK = Trim$(CStr(ws.Cells(r, 7).Value))  ' G
+        sEN = Trim$(CStr(ws.Cells(r, 3).Value))  ' C
+        lDK = Trim$(CStr(ws.Cells(r, 8).Value))  ' H
+        lENg = Trim$(CStr(ws.Cells(r, 4).Value)) ' D
+        ws.Cells(r, 20).Value = IIf(Len(sDK) > 0, sDK, sEN)   ' T
+        ws.Cells(r, 21).Value = IIf(Len(lDK) > 0, lDK, lENg)  ' U
+    Next r
+End Sub
+
+' =========================
+' PROMPT BUILDER (JSON)
+' =========================
+Private Function BuildJSONTranslatePrompt(ByVal promptTransl As String, ByVal targetName As String, _
+                                          ByVal chunk As Collection) As String
+    Dim sb As String, i As Long, p As String
+    p = Replace(promptTransl, "<TARGET>", targetName)
+    sb = p & vbCrLf & _
+         "Returnér KUN gyldig JSON i dette format:" & vbCrLf & _
+         "{""rows"":[{""i"":1,""text"":""...""},{""i"":2,""text"":""...""}]}" & vbCrLf & _
+         "Antal elementer: " & chunk.count & vbCrLf & _
+         "Ingen forklaringer, ingen kodeblokke." & vbCrLf & vbCrLf & _
+         "Kildetekster (nummereret):" & vbCrLf
+    For i = 1 To chunk.count
+        sb = sb & CStr(i) & ". " & SanitizeForModel(CStr(chunk(i))) & vbCrLf
+    Next i
+    BuildJSONTranslatePrompt = sb
+End Function
+
+
+' =========================
+' KONFIG / UTILS
+' =========================
+Private Sub ReadConfiguration(ByVal ws As Worksheet, _
+    ByRef apiKey As String, ByRef modelName As String, _
+    ByRef promptTransl As String, ByRef tempTranslate As Double, _
+    ByRef shortDict As Object, ByRef longDict As Object, _
+    ByRef skipDict As Object, ByRef langs As Object)
+
+    Dim lastRow As Long: lastRow = ws.Cells(ws.Rows.count, 1).End(xlUp).row
+    Dim i As Long, key As String, val As Variant
+    For i = 2 To lastRow
+        key = Trim$(CStr(ws.Cells(i, 1).Value))
+        val = ws.Cells(i, 2).Value
+        Select Case UCase$(key)
+            Case "API_KEY": apiKey = CStr(val)
+            Case "MODEL": modelName = CStr(val)
+            Case "PROMPT_TRANSLATE": promptTransl = CStr(val)
+            Case "TEMP_TRANSLATE": tempTranslate = CDbl(val)
+            Case Else
+                If Left$(UCase$(key), 6) = "SHORT_" Then
+                    shortDict(Mid$(key, 7)) = CInt(val)
+                    If CInt(val) = 1 Then If Not langs.Exists(Mid$(key, 7)) Then langs.Add Mid$(key, 7), True
+                ElseIf Left$(UCase$(key), 5) = "LONG_" Then
+                    longDict(Mid$(key, 6)) = CInt(val)
+                    If CInt(val) = 1 Then If Not langs.Exists(Mid$(key, 6)) Then langs.Add Mid$(key, 6), True
+                ElseIf Left$(UCase$(key), 5) = "SKIP_" Then
+                    skipDict(Mid$(key, 6)) = CInt(val)
+                End If
+        End Select
+    Next i
+End Sub
+
+Private Function GetOutputColumn(langCode As String, isShort As Boolean) As Long
+    Select Case UCase$(langCode)
+        Case "EN": GetOutputColumn = IIf(isShort, 3, 4)
+        Case "DE": GetOutputColumn = IIf(isShort, 5, 6)
+        Case "DK": GetOutputColumn = IIf(isShort, 7, 8)
+        Case "FI": GetOutputColumn = IIf(isShort, 9, 10)
+        Case "NL": GetOutputColumn = IIf(isShort, 11, 12)
+        Case "NO": GetOutputColumn = IIf(isShort, 13, 14)
+        Case "PL": GetOutputColumn = IIf(isShort, 15, 16)
+        Case "SE": GetOutputColumn = IIf(isShort, 17, 18)
+        Case Else: GetOutputColumn = IIf(isShort, 3, 4)
+    End Select
+End Function
+
+Private Function GetTargetLanguageName(langCode As String) As String
+    Select Case UCase$(langCode)
+        Case "DE": GetTargetLanguageName = "German"
+        Case "FI": GetTargetLanguageName = "Finnish"
+        Case "NL": GetTargetLanguageName = "Dutch"
+        Case "SE": GetTargetLanguageName = "Swedish"
+        Case "NO": GetTargetLanguageName = "Norwegian"
+        Case "PL": GetTargetLanguageName = "Polish"
+        Case "DK": GetTargetLanguageName = "Danish"
+        Case "EN": GetTargetLanguageName = "English"
+        Case Else:  GetTargetLanguageName = langCode
+    End Select
+End Function
+
+Private Function GetMaxLastRow(ws As Worksheet, cols As Variant) As Long
+    Dim i As Long, lr As Long, m As Long
+    m = 2
+    For i = LBound(cols) To UBound(cols)
+        lr = ws.Cells(ws.Rows.count, CStr(cols(i))).End(xlUp).row
+        If lr > m Then m = lr
+    Next i
+    GetMaxLastRow = m
+End Function
+
+Private Function GetFlag(d As Object, langCode As String) As Integer
+    If d.Exists(UCase$(langCode)) Then GetFlag = CInt(d(UCase$(langCode))) Else GetFlag = 0
+End Function
+
+Private Function GetSkip(d As Object, langCode As String) As Integer
+    If d.Exists(UCase$(langCode)) Then GetSkip = CInt(d(UCase$(langCode))) Else GetSkip = 0
+End Function
+
+Private Function NormalizeNewlines(ByVal s As String) As String
+    s = Replace(s, vbCrLf, vbLf)
+    s = Replace(s, vbCr, vbLf)
+    NormalizeNewlines = s
+End Function
+
+Private Function SanitizeForModel(ByVal s As String) As String
+    s = Replace(s, Chr(0), "")
+    SanitizeForModel = s
+End Function
+
+
+' =========================
+' API-KALD (JSON batch)
+' =========================
+Private Function CallOpenAI_JSON( _
+    wsLog As Worksheet, apiKey As String, modelName As String, _
+    temperature As Double, userPrompt As String, _
+    Optional ByRef outFinishReason As String, _
+    Optional ByRef outCompletionTokens As Long) As String
+
+    On Error GoTo APIError
+
+    Dim http As Object: Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    Dim url As String: url = "https://api.openai.com/v1/chat/completions"
+    Dim payload As String, responseText As String
+    Dim json As Object, nextLogLine As Long
+
+    Dim sys As String
+    sys = "You are a translation engine. Always respond with ONLY valid JSON. Do not add commentary. No markdown."
+
+    payload = "{""model"":""" & modelName & """," & _
+              """response_format"":{""type"":""json_object""}," & _
+              """messages"":[{" & _
+                """role"":""system"",""content"":""" & JsonEscape(sys) & """},{" & _
+                """role"":""user"",""content"":""" & JsonEscape(userPrompt) & """}]," & _
+              """temperature"":" & Replace(Format$(temperature, "0.0"), ",", ".") & "," & _
+              """max_tokens"":4096" & _
+            "}"
+
+    http.setTimeouts 30000, 30000, 120000, 120000
+    http.Open "POST", url, False
+    http.setRequestHeader "Content-Type", "application/json"
+    http.setRequestHeader "Authorization", "Bearer " & apiKey
+    http.send payload
+
+    responseText = http.responseText
+
+    nextLogLine = wsLog.Cells(wsLog.Rows.count, 1).End(xlUp).row + 1
+    wsLog.Cells(nextLogLine, 1).Value = Now
+    wsLog.Cells(nextLogLine, 2).Value = url
+    wsLog.Cells(nextLogLine, 3).Value = payload
+    wsLog.Cells(nextLogLine, 4).Value = http.Status & " " & http.statusText
+    wsLog.Cells(nextLogLine, 5).Value = responseText
+
+    If http.Status = 200 Then
+        Set json = JsonConverter.ParseJson(responseText)
+        If json.Exists("choices") And json("choices").count > 0 Then
+            Dim content As String
+            content = CStr(json("choices")(1)("message")("content"))
+            content = UnwrapJSONStringIfNeeded(content) ' unwrap ved kilden
+            CallOpenAI_JSON = content
+
+            outFinishReason = ""
+            On Error Resume Next
+            outFinishReason = CStr(json("choices")(1)("finish_reason"))
+            outCompletionTokens = CLng(json("usage")("completion_tokens"))
+            wsLog.Cells(nextLogLine, 6).Value = outFinishReason
+            wsLog.Cells(nextLogLine, 7).Value = json("usage")("prompt_tokens")
+            wsLog.Cells(nextLogLine, 8).Value = outCompletionTokens
+            wsLog.Cells(nextLogLine, 9).Value = json("usage")("total_tokens")
+            On Error GoTo 0
+        Else
+            CallOpenAI_JSON = "{}"
+        End If
+    Else
+        CallOpenAI_JSON = "{}"
+    End If
+    Exit Function
+APIError:
+    CallOpenAI_JSON = "{}"
+End Function
+
+Private Function JsonEscape(ByVal str As String) As String
+    str = Replace(str, "\", "\\")
+    str = Replace(str, """", "\""")
+    str = Replace(str, vbCrLf, "\n")
+    str = Replace(str, vbCr, "\n")
+    str = Replace(str, vbLf, "\n")
+    str = Replace(str, vbTab, "\t")
+    JsonEscape = str
+End Function
+
+
+' =========================
+' RYD MARKERINGER
+' =========================
+Private Sub ClearScanFormatting(ws As Worksheet)
+    Dim rng As Range
+    If ws Is Nothing Then Exit Sub
+    Set rng = ws.UsedRange
+    If rng Is Nothing Then Exit Sub
+    On Error Resume Next
+    rng.Interior.ColorIndex = xlNone
+    rng.Font.ColorIndex = xlAutomatic
+    rng.ClearComments
+    On Error GoTo 0
+End Sub
+
+
+' =========================
+' SCAN: "chatgpt"
+' =========================
+Private Function FlagChatGPTMentions(ByVal ws As Worksheet, Optional ByRef firstAddr As String = "") As Long
+    Dim rng As Range, found As Range, firstAddress As String
+    Dim count As Long
+    If ws Is Nothing Then Exit Function
+    Set rng = ws.UsedRange
+    If rng Is Nothing Then Exit Function
+
+    Set found = rng.Find(What:="chatgpt", LookIn:=xlValues, LookAt:=xlPart, SearchOrder:=xlByRows, MatchCase:=False)
+    If Not found Is Nothing Then
+        firstAddress = found.Address
+        Do
+            With found
+                .Interior.Color = RGB(255, 0, 0)
+                .Font.Color = RGB(255, 255, 255)
+            End With
+            count = count + 1
+            If Len(firstAddr) = 0 Then firstAddr = firstAddress
+            Set found = rng.FindNext(found)
+        Loop While Not found Is Nothing And found.Address <> firstAddress
+    End If
+    FlagChatGPTMentions = count
+End Function
+
+
+' =========================
+' HTML-VALIDERING
+' =========================
+Private Function ValidateHTMLInSheet(ByVal ws As Worksheet, Optional ByRef firstErrAddr As String = "") As Long
+    Dim rng As Range, c As Range
+    Dim errCount As Long, reason As String
+    If ws Is Nothing Then Exit Function
+    Set rng = ws.UsedRange
+    If rng Is Nothing Then Exit Function
+
+    For Each c In rng.Cells
+        On Error GoTo NextCell
+        If IsError(c.Value) Then GoTo NextCell
+
+        Dim txt As String: txt = CStr(c.Value)
+        If InStr(1, txt, "<", vbTextCompare) > 0 Or InStr(1, txt, ">", vbTextCompare) > 0 Then
+            If Not IsHTMLWellFormed(txt, reason) Then
+                c.Interior.Color = RGB(255, 235, 156)
+                c.Font.Color = RGB(0, 0, 0)
+                On Error Resume Next
+                c.ClearComments
+                c.AddComment "HTML-check: " & reason
+                On Error GoTo 0
+                errCount = errCount + 1
+                If Len(firstErrAddr) = 0 Then firstErrAddr = c.Address
+            End If
+        End If
+NextCell:
+        On Error GoTo 0
+    Next c
+    ValidateHTMLInSheet = errCount
+End Function
+
+Private Function IsHTMLWellFormed(ByVal html As String, Optional ByRef reason As String = "") As Boolean
+    If InStr(1, html, "<", vbTextCompare) > 0 And InStr(1, html, ">", vbTextCompare) = 0 Then
+        reason = "Ufuldstændigt tag: '<' uden '>'."
+        IsHTMLWellFormed = False: Exit Function
+    End If
+    If InStr(1, html, ">", vbTextCompare) > 0 And InStr(1, html, "<", vbTextCompare) = 0 Then
+        reason = "Løst '>' uden åbning."
+        IsHTMLWellFormed = False: Exit Function
+    End If
+
+    Dim rxQuick As Object: Set rxQuick = CreateObject("VBScript.RegExp")
+    With rxQuick
+        .Global = True: .IgnoreCase = True: .MultiLine = True
+        .Pattern = "<[^>]*$"
+    End With
+    If rxQuick.Test(html) Then
+        reason = "Ufuldstændigt tag: mangler '>' til sidst."
+        IsHTMLWellFormed = False: Exit Function
+    End If
+
+    rxQuick.Pattern = "<[^>]*<"
+    If rxQuick.Test(html) Then
+        reason = "Ufuldstændigt tag: nyt '<' før forrige '>'."
+        IsHTMLWellFormed = False: Exit Function
+    End If
+
+    html = RemoveHtmlCommentsAndPI(html)
+
+    Dim rx As Object: Set rx = CreateObject("VBScript.RegExp")
+    With rx
+        .Pattern = "<\s*/?\s*([a-zA-Z0-9:-]+)([^>]*)>"
+        .Global = True: .IgnoreCase = True: .MultiLine = True
+    End With
+    Dim matches As Object: Set matches = rx.Execute(html)
+
+    Dim stack As New Collection
+    Dim m As Object, tagName As String, isClose As Boolean, isSelfClose As Boolean
+
+    For Each m In matches
+        tagName = LCase$(Trim$(m.SubMatches(0)))
+        isClose = (Left$(m.Value, 2) = "</")
+
+        If IsVoidHTMLTag(tagName) Then
+            If isClose Then
+                reason = "Lukket void-tag '</" & tagName & ">' fundet."
+                IsHTMLWellFormed = False: Exit Function
+            End If
+        Else
+            isSelfClose = (Right$(Trim$(m.Value), 2) = "/>")
+            If isSelfClose And Not isClose Then
+                ' OK
+            ElseIf isClose Then
+                If stack.count = 0 Then
+                    reason = "Uventet lukket tag '</" & tagName & ">' uden åbning."
+                    IsHTMLWellFormed = False: Exit Function
+                End If
+                If LCase$(CStr(stack.item(stack.count))) <> tagName Then
+                    reason = "Mismatchet lukning '</" & tagName & ">' – forventede '</" & CStr(stack.item(stack.count)) & ">'."
+                    IsHTMLWellFormed = False: Exit Function
+                End If
+                stack.Remove stack.count
+            Else
+                stack.Add tagName
+            End If
+        End If
+    Next m
+
+    If stack.count > 0 Then
+        reason = "Mangler lukning for '<" & CStr(stack.item(stack.count)) & ">' (og evt. flere)."
+        IsHTMLWellFormed = False
+    Else
+        IsHTMLWellFormed = True
+    End If
+End Function
+
+Private Function RemoveHtmlCommentsAndPI(ByVal s As String) As String
+    Dim rx As Object: Set rx = CreateObject("VBScript.RegExp")
+    With rx
+        .Pattern = "<!--[\s\S]*?-->"
+        .Global = True: .IgnoreCase = True: .MultiLine = True
+    End With
+    s = rx.Replace(s, "")
+    rx.Pattern = "<!\s*DOCTYPE[\s\S]*?>|<\?[\s\S]*?\?>"
+    s = rx.Replace(s, "")
+    RemoveHtmlCommentsAndPI = s
+End Function
+
+Private Function IsVoidHTMLTag(ByVal name As String) As Boolean
+    Select Case LCase$(name)
+        Case "area", "base", "br", "col", "embed", "hr", "img", "input", _
+             "link", "meta", "param", "source", "track", "wbr"
+            IsVoidHTMLTag = True
+        Case Else
+            IsVoidHTMLTag = False
+    End Select
+End Function
+
+Private Function StripOuterQuotes(ByVal s As String) As String
+    Dim T As String: T = Trim$(CStr(s))
+    If Len(T) >= 2 Then
+        If Left$(T, 1) = """" And Right$(T, 1) = """" Then
+            T = Mid$(T, 2, Len(T) - 2)
+        ElseIf Left$(T, 1) = ChrW(&H201C) And Right$(T, 1) = ChrW(&H201D) Then
+            T = Mid$(T, 2, Len(T) - 2)
+        End If
+    End If
+    StripOuterQuotes = T
+End Function
+
+
+' =========================
+' SEND/RETRY/MERGE
+' =========================
+Private Sub DoTranslateBatch(ws As Worksheet, wsLog As Worksheet, _
+    apiKey As String, model As String, promptTransl As String, temp As Double, _
+    langCode As String, isShort As Boolean, lastRow As Long, skipDict As Object)
+Private Function CountBatches(texts As Collection, ByVal MAX_ROWS As Long, ByVal MAX_CHARS As Long) As Long
+    Dim i As Long, n As Long, total As Long
+    Do While n < texts.count
+        Dim used As Long: used = 0
+        Dim added As Long: added = 0
+        For i = n + 1 To texts.count
+            If added >= MAX_ROWS Then Exit For
+            If used + Len(CStr(texts(i))) > MAX_CHARS And added > 0 Then Exit For
+            used = used + Len(CStr(texts(i)))
+            added = added + 1
+        Next i
+        If added = 0 Then added = 1
+        n = n + added
+        total = total + 1
+    Loop
+    CountBatches = total
+End Function
+
+    Const STATUS_COL As Long = 26   ' Z
+    Dim baseCol As Long: baseCol = IIf(isShort, 20, 21) ' T/U
+    Dim outCol  As Long: outCol = GetOutputColumn(langCode, isShort)
+
+    Dim rowsToDo As New Collection
+    Dim textsToDo As New Collection
+    ' --- Batch-progress (X af Y) ---
+    Const MAX_ROWS As Long = 10
+    Const MAX_CHARS As Long = 7000
+
+    Dim batchNum As Long: batchNum = 0
+    Dim totalBatches As Long: totalBatches = CountBatches(textsToDo, MAX_ROWS, MAX_CHARS)
+
+    Dim noProgressStreak As Long: noProgressStreak = 0
+
+    Dim r As Long, baseText As String, existing As String, st As String
+
+    For r = 2 To lastRow
+        baseText = Trim$(CStr(ws.Cells(r, baseCol).Value))
+        If Len(baseText) = 0 Then GoTo NextR
+
+        existing = Trim$(CStr(ws.Cells(r, outCol).Value))
+        If Len(existing) > 0 Then GoTo NextR
+
+        st = Trim$(CStr(ws.Cells(r, STATUS_COL).Value))
+        If UCase$(st) = "INPROG" Then GoTo NextR
+
+        ws.Cells(r, STATUS_COL).Value = "INPROG"
+        rowsToDo.Add r
+        textsToDo.Add baseText
+NextR:
+    Next r
+
+    If rowsToDo.count = 0 Then Exit Function
+
+    Dim startIdx As Long: startIdx = 1
+    Dim endIdx As Long
+    Dim targetName As String: targetName = GetTargetLanguageName(langCode)
+
+    ' Batch-størrelse
+    Const MAX_ROWS As Long = 10
+    Const MAX_CHARS As Long = 7000
+
+    Dim noProgressStreak As Long: noProgressStreak = 0
+
+    Do While startIdx <= rowsToDo.count
+        batchNum = batchNum + 1
+        HandsOff_Update "Sender batch " & batchNum & " af " & totalBatches & " ? " & targetName
+
+        Dim chunk As New Collection
+        Dim rowIdx As New Collection
+        Dim totalChars As Long: totalChars = 0
+
+        Dim i As Long, T As String
+        For i = startIdx To rowsToDo.count
+            T = CStr(textsToDo(i))
+            If chunk.count >= MAX_ROWS Then Exit For
+            If totalChars + Len(T) > MAX_CHARS And chunk.count > 0 Then Exit For
+            chunk.Add T
+            rowIdx.Add rowsToDo(i)
+            totalChars = totalChars + Len(T)
+        Next i
+
+        If chunk.count = 0 Then
+            chunk.Add textsToDo(startIdx)
+            rowIdx.Add rowsToDo(startIdx)
+            endIdx = startIdx
+        Else
+            endIdx = startIdx + chunk.count - 1
+        End If
+
+        Dim raw As String, fr As String, ct As Long
+        HandsOff_Update "Sender batch (" & rowIdx.count & ") ? " & targetName
+        raw = SendChunkWithRetry(wsLog, apiKey, model, promptTransl, temp, targetName, chunk)
+        raw = UnwrapJSONStringIfNeeded(raw)
+
+        Dim json As Object, ok As Boolean, wroteCount As Long
+        ok = False: wroteCount = 0
+
+        Set json = Nothing
+        On Error Resume Next
+        Set json = JsonConverter.ParseJson(raw)
+        On Error GoTo 0
+
+        If Not json Is Nothing Then
+            If TypeName(json) = "String" Then
+                Dim inner As String
+                inner = UnwrapJSONStringIfNeeded(CStr(json))
+                On Error Resume Next
+                Set json = JsonConverter.ParseJson(inner)
+                On Error GoTo 0
+            End If
+        End If
+
+        If Not json Is Nothing Then
+            On Error Resume Next
+            If json.Exists("rows") Then
+                ok = True
+                Dim arr As Object: Set arr = json("rows")
+                Dim j As Long, idx As Long
+
+                For j = 1 To arr.count
+                    Dim item As Object: Set item = arr(j)
+                    Dim val As String
+                    On Error Resume Next
+                    val = CStr(item("text"))
+                    idx = CLng(item("i"))
+                    On Error GoTo 0
+                    If idx <= 0 Or idx > arr.count Then idx = j
+
+                    val = StripOuterQuotes(val)
+                    val = Replace(val, "_x000D_", "")
+                    val = Replace(val, vbCrLf, vbLf)
+                    val = Replace(val, vbCr, vbLf)
+                    val = Trim$(val)
+
+                    Dim rr As Long: rr = CLng(rowIdx(idx))
+                    If Len(Trim$(CStr(ws.Cells(rr, outCol).Value))) = 0 Then
+                        ws.Cells(rr, outCol).Value = val
+                        wroteCount = wroteCount + 1
+                    End If
+                    ws.Cells(rr, STATUS_COL).Value = ""
+                Next j
+            End If
+        End If
+
+        If Not ok Then
+            Dim lines() As String
+            lines = Split(NormalizeNewlines(raw), vbLf)
+            Dim n As Long: n = UBound(lines) - LBound(lines) + 1
+            Dim limit As Long: limit = IIf(n < chunk.count, n, chunk.count)
+
+            For i = 1 To limit
+                Dim v As String: v = Trim$(lines(i - 1))
+                v = StripOuterQuotes(v)
+                v = Replace(v, "_x000D_", "")
+                v = Replace(v, vbCrLf, vbLf)
+                v = Replace(v, vbCr, vbLf)
+                v = Trim$(v)
+
+                Dim rwrite As Long: rwrite = CLng(rowIdx(i))
+                If Len(Trim$(CStr(ws.Cells(rwrite, outCol).Value))) = 0 Then
+                    ws.Cells(rwrite, outCol).Value = v
+                    wroteCount = wroteCount + 1
+                End If
+                ws.Cells(rwrite, STATUS_COL).Value = ""
+            Next i
+
+            For i = limit + 1 To rowIdx.count
+                ws.Cells(CLng(rowIdx(i)), STATUS_COL).Value = "ERR"
+            Next i
+        End If
+
+        If wroteCount = 0 Then
+            noProgressStreak = noProgressStreak + 1
+            If noProgressStreak >= 3 Then Exit Do
+        Else
+            noProgressStreak = 0
+        End If
+
+        startIdx = endIdx + 1
+        DoEvents
+    Loop
+End Function
+
+Private Function CallChunk(ByVal wsLog As Worksheet, ByVal apiKey As String, _
+                           ByVal model As String, ByVal prompt As String, _
+                           ByVal temp As Double) As String
+    Dim fr As String, ct As Long
+    CallChunk = CallOpenAI_JSON(wsLog, apiKey, model, temp, prompt, fr, ct)
+End Function
+
+Private Function SendChunkWithRetry( _
+    wsLog As Worksheet, apiKey As String, model As String, _
+    promptTransl As String, temp As Double, _
+    targetName As String, chunk As Collection) As String
+
+    Dim prompt As String, raw As String, fr As String, ct As Long
+    prompt = BuildJSONTranslatePrompt(promptTransl, targetName, chunk)
+    raw = CallOpenAI_JSON(wsLog, apiKey, model, temp, prompt, fr, ct)
+
+    If Len(Trim$(raw)) > 0 And LCase$(fr) <> "length" Then
+        SendChunkWithRetry = raw
+        Exit Function
+    End If
+
+    If chunk.count <= 1 Then
+        SendChunkWithRetry = raw
+        Exit Function
+    End If
+
+    Dim c1 As New Collection, c2 As New Collection, i As Long, midIdx As Long
+    midIdx = chunk.count \ 2
+    For i = 1 To midIdx: c1.Add chunk(i): Next i
+    For i = midIdx + 1 To chunk.count: c2.Add chunk(i): Next i
+
+    Dim r1 As String, r2 As String
+    r1 = SendChunkWithRetry(wsLog, apiKey, model, promptTransl, temp, targetName, c1)
+    r2 = SendChunkWithRetry(wsLog, apiKey, model, promptTransl, temp, targetName, c2)
+    SendChunkWithRetry = MergeJSONRows(r1, r2)
+End Function
+
+Private Function MergeJSONRows(ByVal a As String, ByVal b As String) As String
+    Dim j1 As Object, j2 As Object
+    Dim rows1 As Object, rows2 As Object
+    Dim ok1 As Boolean, ok2 As Boolean
+    Dim i As Long, off As Long
+    Dim sb As String
+
+    On Error Resume Next
+    Set j1 = JsonConverter.ParseJson(a)
+    If Not j1 Is Nothing Then
+        If j1.Exists("rows") Then Set rows1 = j1("rows"): ok1 = True
+    End If
+    Set j2 = JsonConverter.ParseJson(b)
+    If Not j2 Is Nothing Then
+        If j2.Exists("rows") Then Set rows2 = j2("rows"): ok2 = True
+    End If
+    On Error GoTo 0
+
+    If Not ok1 And Not ok2 Then
+        If Len(Trim$(a)) > 0 Then
+            MergeJSONRows = a
+        Else
+            MergeJSONRows = b
+        End If
+        Exit Function
+    End If
+
+    sb = "{""rows"":["
+    If ok1 Then
+        For i = 1 To rows1.count
+            sb = sb & BuildRowJSON(CLng(rows1(i)("i")), CStr(rows1(i)("text"))) & ","
+        Next i
+    End If
+
+    off = IIf(ok1, rows1.count, 0)
+    If ok2 Then
+        For i = 1 To rows2.count
+            sb = sb & BuildRowJSON(off + CLng(rows2(i)("i")), CStr(rows2(i)("text"))) & ","
+        Next i
+    End If
+
+    If Right$(sb, 1) = "," Then sb = Left$(sb, Len(sb) - 1)
+    sb = sb & "]}"
+    MergeJSONRows = sb
+End Function
+
+Private Function BuildRowJSON(ByVal idx As Long, ByVal txt As String) As String
+    BuildRowJSON = "{""i"":" & idx & ",""text"":""" & JsonEscape(StripOuterQuotes(CStr(txt))) & """}"
+End Function
+
+Private Function UnwrapJSONStringIfNeeded(ByVal s As String) As String
+    Dim T As String: T = Trim$(s)
+    If Len(T) >= 2 Then
+        If Left$(T, 1) = """" And Right$(T, 1) = """" Then
+            T = Mid$(T, 2, Len(T) - 2)
+        End If
+    End If
+    UnwrapJSONStringIfNeeded = T
+End Function
+
+
+' Ryd statusmærker i kolonne Z (26): INPROG / ERR
+Private Sub ClearStatusInprog(ByVal ws As Worksheet)
+    If ws Is Nothing Then Exit Sub
+    Dim lastRow As Long
+    lastRow = ws.Cells(ws.Rows.count, 26).End(xlUp).row
+    If lastRow < 2 Then Exit Sub
+
+    Dim rng As Range
+    Set rng = ws.Range(ws.Cells(2, 26), ws.Cells(lastRow, 26))
+
+    On Error Resume Next
+    rng.Replace What:="INPROG", Replacement:="", LookAt:=xlWhole, SearchOrder:=xlByRows, MatchCase:=False
+    rng.Replace What:="ERR", Replacement:="", LookAt:=xlWhole, SearchOrder:=xlByRows, MatchCase:=False
+    On Error GoTo 0
+End Sub
+
+' Tæller hvor mange batches vi ender med at sende, givet samme regler
+Private Function CountBatches(texts As Collection, ByVal maxRows As Long, ByVal maxChars As Long) As Long
+    Dim i As Long, totalChars As Long, inChunk As Long
+    If texts Is Nothing Then Exit Function
+    If texts.count = 0 Then Exit Function
+    
+    For i = 1 To texts.count
+        Dim T As String: T = CStr(texts(i))
+        If inChunk = 0 Then
+            ' start ny batch
+            inChunk = 1
+            totalChars = Len(T)
+        Else
+            If inChunk >= maxRows Or (totalChars + Len(T) > maxChars) Then
+                CountBatches = CountBatches + 1  ' afslut forrige batch
+                inChunk = 1
+                totalChars = Len(T)
+            Else
+                inChunk = inChunk + 1
+                totalChars = totalChars + Len(T)
+            End If
+        End If
+    Next i
+    
+    If inChunk > 0 Then CountBatches = CountBatches + 1
+End Function
+
+
+
+
+
